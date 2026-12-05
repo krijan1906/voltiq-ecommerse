@@ -33,7 +33,7 @@
             <label class="form-label" for="{{ form.email.id_for_label }}">Email address <span class="text-red">*</span></label>
             {{ form.email }}
             {% if form.email.errors %}<span class="form-error">{{ form.email.errors.0 }}</span>{% endif %}
-            <span class="form-hint">We'll send a verification link — checkout unlocks once verified.</span>
+            <span class="form-hint">We'll send a verification link — verify your email to activate your account.</span>
           </div>
           <div class="form-group span-2">
             <label class="form-label" for="{{ form.phone.id_for_label }}">Phone number</label>

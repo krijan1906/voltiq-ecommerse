@@ -6,34 +6,52 @@
 <div class="page-narrow">
   <div class="panel" style="text-align:center">
     <div class="verify-illustration">{% icon "mail" %}</div>
-    <h1>Verify your email</h1>
+    <h1>{% if send_failed %}Email not sent{% else %}Check your email{% endif %}</h1>
     <p class="muted" style="font-size:.88rem;line-height:1.7">
-      We sent a verification link to <strong>{{ email }}</strong>.
-      Open it to unlock checkout, order updates and invoices.
+      {% if send_failed %}
+        We couldn't send a verification link to <strong>{{ email|default:"your email address" }}</strong>.
+        The mail server rejected the message — check the address and request a new link below.
+      {% elif email %}
+        We sent a verification link to <strong>{{ email }}</strong>.
+        Click the link in that email to activate your account before signing in. Links expire after
+        {{ expires_hours }} hours.
+      {% else %}
+        We sent a verification link to your registered email address.
+        Click the link in that email to activate your account before signing in. Links expire after
+        {{ expires_hours }} hours.
+      {% endif %}
     </p>
 
-    {% if debug_url %}
-      <div class="debug-link" style="text-align:left">
-        <strong>Development mode:</strong> email delivery is not configured, so use this link directly:<br>
-        <a href="{{ debug_url }}">{{ debug_url }}</a>
-      </div>
-    {% endif %}
+    <form action="{% url 'accounts:resend_verification' %}" method="post" style="text-align:left;margin-top:22px">
+      {% csrf_token %}
+      {% if email %}
+        <input type="hidden" name="email" value="{{ email }}">
+      {% else %}
+        <div class="form-group">
+          <label class="form-label" for="{{ form.email.id_for_label }}">{{ form.email.label }}</label>
+          {{ form.email }}
+        </div>
+      {% endif %}
+      <button class="btn btn-primary btn-block" type="submit"{% if resend_wait %} disabled{% endif %}>
+        {% icon "refresh" %}
+        {% if resend_wait %}Request a new link in {{ resend_wait }}s{% else %}Resend verification email{% endif %}
+      </button>
+    </form>
 
-    <div style="display:grid;gap:10px;margin-top:22px">
-      <form action="{% url 'accounts:resend_verification' %}" method="post">
-        {% csrf_token %}
-        <button class="btn btn-primary btn-block" type="submit">{% icon "refresh" %} Resend verification email</button>
-      </form>
-      <a class="btn btn-outline btn-block" href="{% url 'accounts:dashboard' %}">I'll verify later</a>
+    <div style="display:grid;gap:10px;margin-top:12px">
+      <a class="btn btn-outline btn-block" href="{% url 'accounts:login' %}">Back to sign in</a>
     </div>
 
     <div class="alert alert-info" style="text-align:left;margin-top:22px">
       {% icon "info" %}
-      <div>Can't find it? Check spam or promotions, and make sure <strong>{{ email }}</strong> is spelled correctly. Links expire for your security.</div>
+      <div>
+        Can't find the email? Check your Spam or Promotions folder{% if email %}, and make sure <strong>{{ email }}</strong> is spelled correctly{% endif %}.
+        If you didn't register, you can safely ignore the email.
+      </div>
     </div>
 
     <p class="muted" style="font-size:.76rem;margin-top:18px">
-      Wrong address? Update it in <a href="{% url 'accounts:profile' %}">profile settings</a> or <a href="{% url 'core:contact' %}">contact support</a>.
+      Need help? <a href="{% url 'core:contact' %}">Contact support</a>.
     </p>
   </div>
 </div>

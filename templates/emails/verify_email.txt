@@ -2,11 +2,11 @@ Hi {{ user.get_short_name|default:user.email }},
 
 Welcome to {{ site_name }} — premium electronics, powered for life.
 
-Confirm your email address to activate your account and unlock checkout:
+Please confirm your email address to activate your account and sign in:
 
 {{ url }}
 
-This link expires in 3 days. If you didn't create a {{ site_name }} account, you can ignore this email.
+Security notice: This link expires in {{ expires_hours|default:24 }} hours and can only be used once. If you did not register for a {{ site_name }} account, you can safely ignore this email.
 
 For help, contact support@voltiq.com.np.
 

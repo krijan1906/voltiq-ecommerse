@@ -1,18 +1,30 @@
+from datetime import timedelta
 from unittest.mock import patch
 
 from django.core import mail
+from django.core.cache import cache
 from django.test import TestCase
 from django.urls import reverse
 from django.utils import timezone
 
 from apps.accounts.forms import RegisterForm
-from apps.accounts.models import Address, CustomerProfile, EmailVerificationToken, Notification, User
+from apps.accounts.models import (
+    Address,
+    CustomerProfile,
+    EmailVerificationToken,
+    Notification,
+    User,
+)
+from apps.accounts.utils import verification_url
 from apps.core.testing import DEFAULT_PASSWORD, make_address, make_order, make_product, make_user
 
 STRONG_PASSWORD = "VoltiqTest!2026"
 
 
 class RegistrationTests(TestCase):
+    def setUp(self):
+        cache.clear()
+
     def _payload(self, **overrides):
         data = {
             "first_name": "Nabin",
@@ -27,16 +39,41 @@ class RegistrationTests(TestCase):
         data.update(overrides)
         return data
 
-    def test_registration_creates_unverified_user_and_token(self):
+    def test_registration_creates_inactive_unverified_user_and_token(self):
         response = self.client.post(reverse("accounts:register"), self._payload())
         self.assertRedirects(response, reverse("accounts:verify_pending"))
+        self.assertNotIn("_auth_user_id", self.client.session)
         user = User.objects.get(email="nabin@example.com")
+        self.assertFalse(user.is_active)
         self.assertFalse(user.is_email_verified)
         self.assertEqual(user.role, User.Role.CUSTOMER)
         self.assertTrue(user.newsletter_opt_in)
         self.assertTrue(CustomerProfile.objects.filter(user=user).exists())
         self.assertTrue(EmailVerificationToken.objects.filter(user=user, used_at__isnull=True).exists())
-        self.assertTrue(len(mail.outbox) >= 1)
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_verification_email_delivery_and_html_content(self):
+        self.client.post(reverse("accounts:register"), self._payload())
+        self.assertEqual(len(mail.outbox), 1)
+        message = mail.outbox[0]
+        user = User.objects.get(email="nabin@example.com")
+        record = EmailVerificationToken.objects.get(user=user)
+        expected_path = reverse("accounts:verify_email", kwargs={"token": record.token})
+
+        self.assertEqual(message.to, ["nabin@example.com"])
+        self.assertIn("Voltiq", message.subject)
+        self.assertIn(expected_path, message.body)
+        self.assertIn("Welcome to Voltiq", message.body)
+        self.assertIn("ignore this email", message.body)
+
+        html_alternatives = [alt for alt, mimetype in message.alternatives if mimetype == "text/html"]
+        self.assertEqual(len(html_alternatives), 1)
+        html = html_alternatives[0]
+        self.assertIn("VOLTI", html)
+        self.assertIn("Verify Email", html)
+        self.assertIn(expected_path, html)
+        self.assertIn("did not register", html)
+        self.assertEqual(verification_url(record), verification_url(record.token))
 
     def test_registration_rejects_duplicate_email(self):
         make_user(email="duplicate@example.com")
@@ -63,39 +100,136 @@ class RegistrationTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertFalse(User.objects.filter(email="nabin@example.com").exists())
 
-    def test_verification_token_marks_email_verified(self):
+    def test_login_and_protected_features_blocked_before_verification(self):
+        self.client.post(reverse("accounts:register"), self._payload())
+        login_response = self.client.post(
+            reverse("accounts:login"),
+            {"username": "nabin@example.com", "password": STRONG_PASSWORD},
+        )
+        self.assertEqual(login_response.status_code, 200)
+        self.assertContains(login_response, "verify your email address before signing in")
+        self.assertNotIn("_auth_user_id", self.client.session)
+
+        dashboard_response = self.client.get(reverse("accounts:dashboard"))
+        self.assertEqual(dashboard_response.status_code, 302)
+        self.assertIn(reverse("accounts:login"), dashboard_response["Location"])
+
+        checkout_response = self.client.get(reverse("checkout:contact"))
+        self.assertEqual(checkout_response.status_code, 302)
+        self.assertIn(reverse("accounts:login"), checkout_response["Location"])
+
+    def test_verification_link_activates_account_and_allows_login(self):
         self.client.post(reverse("accounts:register"), self._payload())
         user = User.objects.get(email="nabin@example.com")
-        token = EmailVerificationToken.objects.get(user=user)
-        response = self.client.get(reverse("accounts:verify_email", args=[token.token]))
-        self.assertRedirects(response, reverse("accounts:dashboard"))
+        record = EmailVerificationToken.objects.get(user=user)
+
+        verify_response = self.client.get(
+            reverse("accounts:verify_email", kwargs={"token": record.token}), follow=True
+        )
+        self.assertRedirects(verify_response, reverse("accounts:login"))
+        self.assertContains(verify_response, "Email verified")
+
         user.refresh_from_db()
-        token.refresh_from_db()
+        record.refresh_from_db()
+        self.assertTrue(user.is_active)
         self.assertTrue(user.is_email_verified)
         self.assertIsNotNone(user.email_verified_at)
-        self.assertIsNotNone(token.used_at)
+        self.assertIsNotNone(record.used_at)
 
-    def test_verification_email_contains_direct_link(self):
+        login_response = self.client.post(
+            reverse("accounts:login"),
+            {"username": "nabin@example.com", "password": STRONG_PASSWORD},
+        )
+        self.assertRedirects(login_response, reverse("accounts:dashboard"))
+        self.assertEqual(int(self.client.session["_auth_user_id"]), user.pk)
+
+    def test_invalid_verification_link_is_rejected(self):
+        response = self.client.get(
+            reverse("accounts:verify_email", kwargs={"token": "invalid-token-does-not-exist"}),
+            follow=True,
+        )
+        self.assertRedirects(response, reverse("accounts:login"))
+        self.assertContains(response, "verification link is invalid")
+
+    def test_expired_verification_link_is_rejected(self):
+        self.client.post(reverse("accounts:register"), self._payload(email="expired@example.com"))
+        user = User.objects.get(email="expired@example.com")
+        record = EmailVerificationToken.objects.get(user=user)
+        EmailVerificationToken.objects.filter(pk=record.pk).update(
+            expires_at=timezone.now() - timedelta(hours=1)
+        )
+
+        response = self.client.get(
+            reverse("accounts:verify_email", kwargs={"token": record.token}), follow=True
+        )
+        self.assertRedirects(response, reverse("accounts:verify_pending"))
+        self.assertContains(response, "verification link has expired")
+        user.refresh_from_db()
+        self.assertFalse(user.is_active)
+        self.assertFalse(user.is_email_verified)
+
+    def test_already_used_link_and_already_verified_account_are_rejected(self):
+        self.client.post(reverse("accounts:register"), self._payload(email="used@example.com"))
+        user = User.objects.get(email="used@example.com")
+        record = EmailVerificationToken.objects.get(user=user)
+        verify_url = reverse("accounts:verify_email", kwargs={"token": record.token})
+
+        self.client.get(verify_url)
+        second_click = self.client.get(verify_url, follow=True)
+        self.assertRedirects(second_click, reverse("accounts:login"))
+        self.assertContains(second_click, "already verified")
+
+        # Attempting to resend for an already-verified account does not send another email.
+        mail.outbox.clear()
+        resend_response = self.client.post(
+            reverse("accounts:resend_verification"),
+            {"email": user.email},
+            follow=True,
+        )
+        self.assertRedirects(resend_response, reverse("accounts:login"))
+        self.assertContains(resend_response, "already verified")
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_resend_verification_email_respects_cooldown_and_rotates_token(self):
         self.client.post(reverse("accounts:register"), self._payload())
         user = User.objects.get(email="nabin@example.com")
-        token = EmailVerificationToken.objects.get(user=user, used_at__isnull=True)
-        body = "\n".join(message.body for message in mail.outbox)
-        self.assertIn(f"/accounts/verify-email/{token.token}/", body)
-        self.assertNotIn("Verification%20for", body)
-        response = self.client.get(reverse("accounts:verify_email", args=[token.token]))
-        self.assertRedirects(response, reverse("accounts:dashboard"))
-        user.refresh_from_db()
-        self.assertTrue(user.is_email_verified)
+        first = EmailVerificationToken.objects.get(user=user, used_at__isnull=True)
+        mail.outbox.clear()
 
-    def test_expired_verification_token_is_rejected(self):
-        user = make_user(email="expired@example.com", verified=False)
-        token = EmailVerificationToken.objects.create(
-            user=user, token="expired-token", expires_at=timezone.now() - timezone.timedelta(hours=1)
+        # Immediate resend is blocked by the 60-second cooldown to avoid duplicates.
+        blocked = self.client.post(
+            reverse("accounts:resend_verification"),
+            {"email": user.email},
+            follow=True,
         )
-        response = self.client.get(reverse("accounts:verify_email", args=[token.token]))
-        self.assertRedirects(response, reverse("accounts:login"))
-        user.refresh_from_db()
-        self.assertFalse(user.is_email_verified)
+        self.assertRedirects(blocked, reverse("accounts:verify_pending"))
+        self.assertContains(blocked, "Please wait")
+        self.assertEqual(len(mail.outbox), 0)
+
+        # Age the token past cooldown and resend.
+        EmailVerificationToken.objects.filter(pk=first.pk).update(
+            created_at=timezone.now() - timedelta(minutes=2)
+        )
+        resent = self.client.post(
+            reverse("accounts:resend_verification"),
+            {"email": user.email},
+            follow=True,
+        )
+        self.assertRedirects(resent, reverse("accounts:verify_pending"))
+        self.assertContains(resent, "new verification link was sent")
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertFalse(EmailVerificationToken.objects.filter(pk=first.pk).exists())
+        newest = EmailVerificationToken.objects.get(user=user, used_at__isnull=True)
+        self.assertNotEqual(first.token, newest.token)
+
+    def test_registration_warns_when_smtp_fails(self):
+        with patch("apps.accounts.utils.EmailMultiAlternatives.send", side_effect=OSError("SMTP unreachable")):
+            response = self.client.post(reverse("accounts:register"), self._payload(), follow=True)
+        self.assertRedirects(response, reverse("accounts:verify_pending"))
+        self.assertContains(response, "couldn&#x27;t deliver the verification email")
+        # The page must not claim the link was sent when SMTP failed.
+        self.assertNotContains(response, "We sent a verification link")
+        self.assertContains(response, "Email not sent")
 
 
 class LoginTests(TestCase):

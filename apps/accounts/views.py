@@ -21,20 +21,19 @@ from django_ratelimit.decorators import ratelimit
 from apps.accounts.forms import (
     AddressForm,
     LoginForm,
-    OTPForm,
     ProfileForm,
     RegisterForm,
+    ResendVerificationForm,
     StyledPasswordChangeForm,
     StyledSetPasswordForm,
 )
-from apps.accounts.models import Address, Notification
+from apps.accounts.models import Address, EmailVerificationToken, Notification, User
 from apps.accounts.utils import (
-    OTP_TTL_MINUTES,
-    active_otp,
-    issue_otp,
+    VERIFICATION_TTL_HOURS,
+    issue_verification,
     notify_welcome,
     resend_ready_in,
-    send_otp_email,
+    send_verification_email,
 )
 from apps.orders.models import Order
 from apps.payments.models import Payment
@@ -49,7 +48,7 @@ def register(request):
         try:
             with transaction.atomic():
                 user = form.save()
-                _, code = issue_otp(user)
+                token = issue_verification(user)
         except IntegrityError:
             # Two submissions can both pass the duplicate check before either
             # row is written (for example a double-clicked submit button).
@@ -57,14 +56,21 @@ def register(request):
             # form instead of returning a 500 page.
             form.add_error("email", "An account with this email already exists. Try signing in.")
         else:
-            send_otp_email(user, code)
-            login(request, user, backend="django.contrib.auth.backends.ModelBackend")
-            notify_welcome(user)
-            messages.success(
-                request,
-                f"Welcome to {settings.SITE_NAME}! Enter the 4-digit code we emailed to {user.email}.",
-            )
-            request.session["pending_verification"] = True
+            sent = send_verification_email(user, token, request)
+            request.session["pending_verification_email"] = user.email
+            request.session["verification_email_failed"] = not sent
+            if sent:
+                messages.success(
+                    request,
+                    f"Account created! We sent a verification link to {user.email}. "
+                    "Verify your email to activate your account.",
+                )
+            else:
+                messages.error(
+                    request,
+                    f"Your account was created, but we couldn't deliver the verification email to {user.email}. "
+                    "The server log contains the exact SMTP error. Click 'Resend verification email' to try again.",
+                )
             return redirect("accounts:verify_pending")
     return render(request, "accounts/register.html", {"form": form})
 
@@ -74,20 +80,30 @@ def login_view(request):
         return redirect("accounts:dashboard")
     next_url = request.GET.get("next") or request.POST.get("next") or ""
     form = LoginForm(request, data=request.POST or None)
-    if request.method == "POST" and form.is_valid():
-        user = form.get_user()
-        login(request, user, backend="django.contrib.auth.backends.ModelBackend")
-        if not form.cleaned_data.get("remember_me"):
-            request.session.set_expiry(0)
-        else:
-            request.session.set_expiry(settings.SESSION_COOKIE_AGE)
-        messages.success(request, f"Welcome back, {user.get_short_name()}.")
-        if next_url and url_has_allowed_host_and_scheme(
-            next_url, allowed_hosts={request.get_host()}, require_https=request.is_secure()
-        ):
-            return redirect(next_url)
-        return redirect("accounts:dashboard")
-    return render(request, "accounts/login.html", {"form": form, "next": next_url})
+    unverified_email = ""
+    if request.method == "POST":
+        if form.is_valid():
+            user = form.get_user()
+            login(request, user, backend="django.contrib.auth.backends.ModelBackend")
+            request.session.pop("pending_verification_email", None)
+            if not form.cleaned_data.get("remember_me"):
+                request.session.set_expiry(0)
+            else:
+                request.session.set_expiry(settings.SESSION_COOKIE_AGE)
+            messages.success(request, f"Welcome back, {user.get_short_name()}.")
+            if next_url and url_has_allowed_host_and_scheme(
+                next_url, allowed_hosts={request.get_host()}, require_https=request.is_secure()
+            ):
+                return redirect(next_url)
+            return redirect("accounts:dashboard")
+        if form.unverified_user is not None:
+            unverified_email = form.unverified_user.email
+            request.session["pending_verification_email"] = unverified_email
+    return render(
+        request,
+        "accounts/login.html",
+        {"form": form, "next": next_url, "unverified_email": unverified_email},
+    )
 
 
 @require_POST
@@ -97,59 +113,132 @@ def logout_view(request):
     return redirect("core:home")
 
 
-@login_required
 def verify_pending(request):
-    if request.user.is_email_verified:
-        messages.success(request, "Your email is already verified.")
+    if request.user.is_authenticated and request.user.is_email_verified:
+        messages.info(request, "Your email is already verified.")
         return redirect("accounts:dashboard")
-    form = OTPForm(request.POST or None)
-    if request.method == "POST" and form.is_valid():
-        record = active_otp(request.user)
-        if record is None or not record.is_valid:
-            form.add_error("code", "That code is no longer valid. Request a new one.")
-        elif not record.matches(form.cleaned_data["code"]):
-            record.register_failed_attempt()
-            remaining = max(0, record.MAX_ATTEMPTS - record.attempts)
-            if remaining:
-                form.add_error(
-                    "code",
-                    f"That code is not correct. {remaining} attempt{'s' if remaining > 1 else ''} left.",
-                )
-            else:
-                form.add_error("code", "Too many incorrect attempts. Request a new code.")
-        else:
-            record.consume()
-            request.user.mark_email_verified()
-            notify_welcome(request.user)
-            request.session.pop("pending_verification", None)
-            messages.success(request, "Email verified! You can now complete checkout.")
-            return redirect("accounts:dashboard")
+
+    pending_email = (
+        request.user.email
+        if request.user.is_authenticated
+        else request.session.get("pending_verification_email", "")
+    )
+    resend_wait = 0
+    if pending_email:
+        pending_user = (
+            request.user
+            if request.user.is_authenticated
+            else User.objects.filter(email__iexact=pending_email).first()
+        )
+        if pending_user and not pending_user.is_email_verified:
+            resend_wait = resend_ready_in(pending_user)
+
+    form = ResendVerificationForm(initial={"email": pending_email} if pending_email else None)
     return render(
         request,
         "accounts/verify_pending.html",
         {
+            "email": pending_email,
             "form": form,
-            "email": request.user.email,
-            "resend_wait": resend_ready_in(request.user),
-            "expires_minutes": OTP_TTL_MINUTES,
+            "resend_wait": resend_wait,
+            "expires_hours": VERIFICATION_TTL_HOURS,
+            "send_failed": request.session.get("verification_email_failed", False),
         },
     )
 
 
-@login_required
-@ratelimit(key="user", rate="5/h", method="POST", block=True)
+@require_POST
+@ratelimit(key="user_or_ip", rate="10/h", method="POST", block=True)
 def resend_verification(request):
-    if request.user.is_email_verified:
-        messages.info(request, "Your email is already verified.")
-        return redirect("accounts:dashboard")
-    wait = resend_ready_in(request.user)
+    if request.user.is_authenticated:
+        if request.user.is_email_verified:
+            messages.info(request, "Your email is already verified.")
+            return redirect("accounts:dashboard")
+        target_user = request.user
+    else:
+        raw_email = (
+            request.POST.get("email") or request.session.get("pending_verification_email") or ""
+        ).strip().lower()
+        if not raw_email:
+            messages.error(request, "Enter the email address you registered with to resend the link.")
+            return redirect("accounts:verify_pending")
+        target_user = User.objects.filter(email__iexact=raw_email).first()
+        if target_user is None:
+            messages.info(
+                request,
+                "If an unverified account exists for that email address, a verification link has been sent.",
+            )
+            return redirect("accounts:verify_pending")
+        if target_user.is_email_verified:
+            request.session.pop("pending_verification_email", None)
+            messages.info(request, "Your email is already verified. You can sign in.")
+            return redirect("accounts:login")
+
+    request.session["pending_verification_email"] = target_user.email
+    wait = resend_ready_in(target_user)
     if wait:
-        messages.warning(request, f"Please wait {wait} seconds before requesting another code.")
+        messages.warning(
+            request,
+            f"Please wait {wait} seconds before requesting another verification email.",
+        )
         return redirect("accounts:verify_pending")
-    _, code = issue_otp(request.user)
-    send_otp_email(request.user, code)
-    messages.success(request, f"A new 4-digit code was sent to {request.user.email}.")
+
+    token = issue_verification(target_user)
+    sent = send_verification_email(target_user, token, request)
+    request.session["verification_email_failed"] = not sent
+    if sent:
+        messages.success(request, f"A new verification link was sent to {target_user.email}.")
+    else:
+        messages.error(
+            request,
+            f"We couldn't deliver the verification email to {target_user.email}. "
+            "The server log (logs/voltiq.log) contains the exact SMTP error — check the address and try again.",
+        )
     return redirect("accounts:verify_pending")
+
+
+def verify_email(request, token):
+    record = EmailVerificationToken.objects.select_related("user").filter(token=token).first()
+    if not record:
+        messages.error(request, "This verification link is invalid.")
+        return redirect("accounts:login")
+
+    if record.used_at is not None:
+        if record.user.is_email_verified:
+            messages.info(request, "Your email is already verified. You can sign in.")
+        else:
+            messages.error(request, "This verification link has already been used. Please request a new one.")
+        if request.user.is_authenticated and request.user == record.user:
+            return redirect("accounts:dashboard")
+        return redirect("accounts:login")
+
+    if record.user.is_email_verified:
+        messages.info(request, "Your email is already verified. You can sign in.")
+        if request.user.is_authenticated and request.user == record.user:
+            return redirect("accounts:dashboard")
+        return redirect("accounts:login")
+
+    if not record.is_valid:
+        request.session["pending_verification_email"] = record.user.email
+        messages.error(request, "This verification link has expired. Please request a new one.")
+        return redirect("accounts:verify_pending")
+
+    with transaction.atomic():
+        record.used_at = timezone.now()
+        record.save(update_fields=["used_at"])
+        EmailVerificationToken.objects.filter(
+            user=record.user, used_at__isnull=True
+        ).exclude(pk=record.pk).delete()
+        record.user.mark_email_verified()
+
+    notify_welcome(record.user)
+    request.session.pop("pending_verification_email", None)
+    request.session.pop("pending_verification", None)
+    request.session.pop("verification_email_failed", None)
+    messages.success(request, "Email verified! Your account is now active — you can sign in.")
+    if request.user.is_authenticated and request.user == record.user:
+        return redirect("accounts:dashboard")
+    return redirect("accounts:login")
 
 
 @login_required

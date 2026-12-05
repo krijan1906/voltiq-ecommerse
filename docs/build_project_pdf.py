@@ -2698,7 +2698,8 @@ def review_changed(sender, instance, **kwargs):
             "The footer and dedicated sections collect an email address and an optional hidden name. The view is "
             "rate-limited to five POSTs per IP per minute. It validates the address, filters duplicates by "
             "case-insensitive email and creates a subscription with a random unsubscribe token. A welcome email "
-            "is sent with <b>fail_silently=True</b> so a mail outage does not break the storefront. AJAX requests "
+            "is sent with <b>fail_silently=False</b> inside a try/except so a mail outage is logged "
+            "instead of silently swallowed but still does not break the storefront. AJAX requests "
             "receive JSON; ordinary form posts receive a message and a redirect."
         )
     )

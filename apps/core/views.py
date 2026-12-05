@@ -1,4 +1,5 @@
 import datetime
+import logging
 import secrets
 from decimal import Decimal
 
@@ -20,6 +21,27 @@ from apps.core.models import ContactMessage, NewsletterSubscription, SiteSetting
 from apps.orders.models import Order
 from apps.products.models import Product
 from apps.reviews.models import Review
+
+
+logger = logging.getLogger(__name__)
+
+
+def _send_mail_safe(subject, body, recipient_list):
+    """Send transactional mail without letting a mail outage break the page.
+
+    The exception is logged instead of being swallowed with fail_silently, so
+    SMTP problems are always visible in the console and logs/voltiq.log.
+    """
+    try:
+        send_mail(
+            subject,
+            body,
+            settings.DEFAULT_FROM_EMAIL,
+            recipient_list,
+            fail_silently=False,
+        )
+    except Exception:
+        logger.exception("Email delivery failed for subject %r", subject)
 
 
 def _cached(key, loader, timeout=180):
@@ -116,13 +138,11 @@ def newsletter_subscribe(request):
             subscription.token = secrets.token_urlsafe(24)
         subscription.save()
     if created:
-        send_mail(
+        _send_mail_safe(
             "Welcome to the Voltiq insider list",
             "Thanks for subscribing. You'll be the first to hear about new drops, deals and "
             "expert buying guides.\n\n— Team Voltiq",
-            settings.DEFAULT_FROM_EMAIL,
             [email],
-            fail_silently=True,
         )
     message = "You're on the list! Watch your inbox for exclusive drops."
     if is_ajax:
@@ -147,12 +167,10 @@ def contact(request):
     form = ContactForm(request.POST or None)
     if request.method == "POST" and form.is_valid():
         contact_message = form.save()
-        send_mail(
+        _send_mail_safe(
             f"[Contact] {contact_message.subject}",
             f"From: {contact_message.name} <{contact_message.email}>\nPhone: {contact_message.phone}\n\n{contact_message.message}",
-            settings.DEFAULT_FROM_EMAIL,
             [settings.SUPPORT_EMAIL],
-            fail_silently=True,
         )
         messages.success(request, "Thanks for reaching out. Our team replies within one business day.")
         return redirect("core:contact")
@@ -270,4 +288,11 @@ def error_500(request):
 
 
 def csrf_failure(request, reason=""):
+    logger.warning(
+        "CSRF verification failed: path=%s method=%s referer=%s reason=%s",
+        request.path,
+        request.method,
+        request.META.get("HTTP_REFERER", "-"),
+        reason,
+    )
     return render(request, "errors/403.html", {"csrf_reason": reason}, status=403)

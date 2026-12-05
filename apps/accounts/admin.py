@@ -105,6 +105,7 @@ class AddressAdmin(admin.ModelAdmin):
 @admin.register(EmailVerificationToken)
 class EmailVerificationTokenAdmin(admin.ModelAdmin):
     list_display = ("user", "token", "created_at", "expires_at", "is_used")
+    list_filter = ("used_at",)
     search_fields = ("user__email", "token")
     readonly_fields = ("token", "created_at", "used_at")
     autocomplete_fields = ("user",)

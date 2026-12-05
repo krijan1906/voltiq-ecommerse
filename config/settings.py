@@ -5,11 +5,17 @@ Environment-driven configuration.  PostgreSQL is the production database;
 SQLite is available as a local development fallback when PostgreSQL is not
 installed (set DB_ENGINE=sqlite in .env).
 """
+import logging
+from email.utils import parseaddr
 from pathlib import Path
 
-from decouple import Csv, config
+from decouple import AutoConfig, Csv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+
+# Read .env from the project root explicitly. Values from the real process
+# environment win over .env, which is what production needs.
+config = AutoConfig(search_path=BASE_DIR)
 
 
 def env_bool(key: str, default: bool = False) -> bool:
@@ -36,7 +42,7 @@ ALLOWED_HOSTS = config(
 SITE_NAME = config("SITE_NAME", default="Voltiq")
 SITE_URL = config("SITE_URL", default="http://127.0.0.1:8000").rstrip("/")
 SUPPORT_EMAIL = config("SUPPORT_EMAIL", default="support@voltiq.com.np")
-DEFAULT_FROM_EMAIL = config("DEFAULT_FROM_EMAIL", default="Voltiq <no-reply@voltiq.com.np>")
+DEFAULT_FROM_EMAIL = config("DEFAULT_FROM_EMAIL", default="")
 
 INSTALLED_APPS = [
     "django.contrib.admin",
@@ -196,20 +202,44 @@ MAX_UPLOAD_SIZE_MB = config("MAX_UPLOAD_SIZE_MB", cast=int, default=5)
 CSRF_FAILURE_VIEW = "apps.core.views.csrf_failure"
 
 # ---------------------------------------------------------------------------
-# Email
+# Email (Gmail SMTP)
+#
+# Read with python-decouple so values come from the real environment first and
+# then from the project-root .env. os.getenv() alone is not enough here:
+# decouple does not export .env values into os.environ, so the app password was
+# silently None and every Gmail login failed with 535.
+#
+# EMAIL_HOST_PASSWORD must be a 16-character Google App Password. Never
+# hardcode it in source and never log it.
 # ---------------------------------------------------------------------------
-EMAIL_HOST = config("EMAIL_HOST", default="")
-if EMAIL_HOST:
-    EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
-    EMAIL_PORT = config("EMAIL_PORT", cast=int, default=587)
-    EMAIL_USE_TLS = env_bool("EMAIL_USE_TLS", True)
-    EMAIL_USE_SSL = env_bool("EMAIL_USE_SSL", False)
-    EMAIL_HOST_USER = config("EMAIL_HOST_USER", default="")
-    EMAIL_HOST_PASSWORD = config("EMAIL_HOST_PASSWORD", default="")
+EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
+EMAIL_HOST = config("EMAIL_HOST", default="smtp.gmail.com").strip()
+EMAIL_PORT = config("EMAIL_PORT", cast=int, default=587)
+EMAIL_USE_TLS = env_bool("EMAIL_USE_TLS", True)
+EMAIL_USE_SSL = env_bool("EMAIL_USE_SSL", False)
+EMAIL_HOST_USER = config("EMAIL_HOST_USER", default="krijanmaharjan15@gmail.com").strip()
+# Google displays app passwords with spaces ("abcd efgh ijkl mnop"); strip them.
+EMAIL_HOST_PASSWORD = config("EMAIL_HOST_PASSWORD", default="").strip().replace(" ", "")
+
+DEFAULT_FROM_EMAIL = DEFAULT_FROM_EMAIL or f"{SITE_NAME} <{EMAIL_HOST_USER}>"
+EMAIL_TIMEOUT = config("EMAIL_TIMEOUT", cast=int, default=10)
+
+_email_logger = logging.getLogger(__name__)
+if not EMAIL_HOST_PASSWORD:
+    _email_logger.error(
+        "EMAIL_HOST_PASSWORD is empty. Gmail SMTP authentication will fail and "
+        "verification emails will NOT be delivered. Set the Google App Password "
+        "in .env (EMAIL_HOST_PASSWORD=...) or in the process environment."
+    )
 else:
-    # Development: verification / reset links are printed to the console.
-    EMAIL_BACKEND = "django.core.mail.backends.console.EmailBackend"
-EMAIL_TIMEOUT = 10
+    _from_addr = parseaddr(DEFAULT_FROM_EMAIL)[1]
+    if EMAIL_HOST_USER and _from_addr.lower() != EMAIL_HOST_USER.lower():
+        _email_logger.warning(
+            "DEFAULT_FROM_EMAIL (%s) does not match EMAIL_HOST_USER (%s). "
+            "Gmail may reject the message.",
+            DEFAULT_FROM_EMAIL,
+            EMAIL_HOST_USER,
+        )
 
 # ---------------------------------------------------------------------------
 # Cache
@@ -307,9 +337,8 @@ LOGGING = {
 # Ensure log directory exists without failing read-only deployments.
 try:
     (BASE_DIR / "logs").mkdir(exist_ok=True)
-    if not DEBUG:
-        LOGGING["root"]["handlers"] = ["console", "file"]
-        LOGGING["loggers"]["apps"]["handlers"] = ["console", "file"]
+    LOGGING["root"]["handlers"] = ["console", "file"]
+    LOGGING["loggers"]["apps"]["handlers"] = ["console", "file"]
 except OSError:
     pass
 

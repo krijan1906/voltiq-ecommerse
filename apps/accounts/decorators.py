@@ -19,6 +19,9 @@ def login_required_customer(view_func):
             return redirect(f"{reverse('accounts:login')}?next={_safe_next(request)}")
         if request.user.is_suspended:
             raise PermissionDenied("Account suspended")
+        if not request.user.is_email_verified:
+            messages.warning(request, "Please verify your email address to continue.")
+            return redirect("accounts:verify_pending")
         return view_func(request, *args, **kwargs)
 
     return wrapper

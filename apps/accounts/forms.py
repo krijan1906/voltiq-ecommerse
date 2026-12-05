@@ -1,6 +1,7 @@
 import re
 
 from django import forms
+from django.contrib.auth import authenticate
 from django.contrib.auth.forms import AuthenticationForm, PasswordChangeForm, SetPasswordForm
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
@@ -64,6 +65,8 @@ class RegisterForm(StyledForm):
             last_name=(self.cleaned_data.get("last_name") or "").strip(),
             phone=self.cleaned_data.get("phone", ""),
             newsletter_opt_in=self.cleaned_data.get("newsletter", False),
+            is_active=False,
+            is_email_verified=False,
         )
         user.set_password(self.cleaned_data["password1"])
         if commit:
@@ -74,29 +77,14 @@ class RegisterForm(StyledForm):
         return user
 
 
-class OTPForm(StyledForm):
-    code = forms.CharField(
-        label="Verification code",
-        max_length=4,
-        widget=forms.TextInput(
-            attrs={
-                "inputmode": "numeric",
-                "pattern": "[0-9]{4}",
-                "maxlength": "4",
-                "autocomplete": "one-time-code",
-                "autofocus": True,
-                "placeholder": "----",
-                "class": "otp-input",
-                "aria-label": "Four digit verification code",
-            }
-        ),
+class ResendVerificationForm(StyledForm):
+    email = forms.EmailField(
+        label="Email address",
+        widget=forms.EmailInput(attrs={"autocomplete": "email", "placeholder": "you@example.com"}),
     )
 
-    def clean_code(self):
-        code = (self.cleaned_data.get("code") or "").strip()
-        if not code.isdigit() or len(code) != 4:
-            raise ValidationError("Enter the four-digit code from the email.")
-        return code
+    def clean_email(self):
+        return self.cleaned_data["email"].strip().lower()
 
 
 class LoginForm(StyledFormMixin, AuthenticationForm):
@@ -110,11 +98,53 @@ class LoginForm(StyledFormMixin, AuthenticationForm):
 
     error_messages = {
         "invalid_login": "Email or password is incorrect. Please try again.",
-        "inactive": "This account is inactive. Please contact support.",
+        "inactive": "Please verify your email address before signing in.",
     }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.unverified_user = None
+
+    def clean(self):
+        username = (self.cleaned_data.get("username") or "").strip().lower()
+        password = self.cleaned_data.get("password")
+
+        if username and password:
+            self.user_cache = authenticate(self.request, username=username, password=password)
+            if self.user_cache is None:
+                candidate = User.objects.filter(email__iexact=username).first()
+                if candidate is not None and candidate.check_password(password):
+                    if not candidate.is_email_verified:
+                        self.unverified_user = candidate
+                        raise ValidationError(
+                            "Please verify your email address before signing in. "
+                            "Check your inbox or request a new verification link.",
+                            code="unverified",
+                        )
+                    if candidate.is_suspended:
+                        raise ValidationError(
+                            "This account is suspended. Contact support@voltiq.com.np for assistance.",
+                            code="suspended",
+                        )
+                    if not candidate.is_active:
+                        raise ValidationError(
+                            "This account is inactive. Please contact support@voltiq.com.np.",
+                            code="inactive",
+                        )
+                raise self.get_invalid_login_error()
+            self.confirm_login_allowed(self.user_cache)
+
+        return self.cleaned_data
 
     def confirm_login_allowed(self, user):
         super().confirm_login_allowed(user)
+        if not user.is_email_verified:
+            self.unverified_user = user
+            raise ValidationError(
+                "Please verify your email address before signing in. "
+                "Check your inbox or request a new verification link.",
+                code="unverified",
+            )
         if user.is_suspended:
             raise ValidationError(
                 "This account is suspended. Contact support@voltiq.com.np for assistance.",

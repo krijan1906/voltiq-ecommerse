@@ -48,7 +48,7 @@ def send_order_confirmation(order):
             message,
             settings.DEFAULT_FROM_EMAIL,
             [order.email],
-            fail_silently=True,
+            fail_silently=False,
         )
     except Exception:  # pragma: no cover - email failure must never break checkout
         logger.exception("Unable to send order confirmation for %s", order.order_number)

@@ -1,5 +1,6 @@
 import csv
 import json
+import logging
 from datetime import timedelta
 from decimal import Decimal
 
@@ -43,6 +44,9 @@ from apps.payments.models import Payment
 from apps.payments.services import mark_cod_collected, record_manual_refund
 from apps.products.models import Product, ProductImage, ProductSpecification, SpecificationField
 from apps.reviews.models import Review
+
+
+logger = logging.getLogger(__name__)
 
 ProductSpecificationFormSet = inlineformset_factory(
     Product,
@@ -562,15 +566,18 @@ def order_update_status(request, order_number):
             url=order.get_absolute_url(),
             kind=Notification.Kind.ORDER,
         )
-    send_mail(
-        f"Order {order.order_number}: {order.get_status_display()}",
-        f"Hi {order.full_name},\n\nYour order {order.order_number} is now {order.get_status_display()}."
-        + (f"\nTracking: {order.courier} {order.tracking_number}" if order.tracking_number else "")
-        + "\n\n— Team Voltiq",
-        settings.DEFAULT_FROM_EMAIL,
-        [order.email],
-        fail_silently=True,
-    )
+    try:
+        send_mail(
+            f"Order {order.order_number}: {order.get_status_display()}",
+            f"Hi {order.full_name},\n\nYour order {order.order_number} is now {order.get_status_display()}."
+            + (f"\nTracking: {order.courier} {order.tracking_number}" if order.tracking_number else "")
+            + "\n\n— Team Voltiq",
+            settings.DEFAULT_FROM_EMAIL,
+            [order.email],
+            fail_silently=False,
+        )
+    except Exception:
+        logger.exception("Unable to send status email for order %s", order.order_number)
     messages.success(request, f"Order status updated to {order.get_status_display()}.")
     return redirect("dashboard:order_detail", order_number=order.order_number)
 
